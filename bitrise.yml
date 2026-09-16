@@ -1,0 +1,73 @@
+format_version: "11"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+
+app:
+  envs:
+  - ORIGIN_SOURCE_DIR: $BITRISE_SOURCE_DIR
+
+workflows:
+  # NOTE: this sample needs a real Shorebird app with an existing release to patch against -
+  # SHOREBIRD_TOKEN and a real shorebird.yaml/release must already exist for this to succeed for real.
+  # Left in --dry-run mode so it validates the whole flow without actually publishing.
+  sample:
+    envs:
+    - SAMPLE_APP_URL: https://github.com/bitrise-samples/sample-apps-flutter-ios-android.git
+    steps:
+    - script:
+        inputs:
+        - content: |-
+            #!/bin/env bash
+            set -ex
+            rm -rf ./_tmp
+    - git::https://github.com/bitrise-steplib/bitrise-step-simple-git-clone.git:
+        inputs:
+        - repository_url: $SAMPLE_APP_URL
+        - branch: master
+        - clone_into_dir: ./_tmp
+    - path::./:
+        inputs:
+        - project_location: ./_tmp
+        - is_debug_mode: "true"
+        - platform: android
+        - release_version: latest
+        - dry_run: "true"
+        - shorebird_token: $SHOREBIRD_TOKEN
+
+  # Ad-hoc local-only workflow for testing this step against a real Shorebird-enabled Flutter project on
+  # your machine, instead of the generic sample app above. Carries no project-specific info - point it at
+  # any project via env vars, set in your own gitignored .bitrise.secrets.yml, e.g.:
+  #
+  #   envs:
+  #   - SHOREBIRD_TOKEN: "sb_api_..."
+  #   - LOCAL_TEST_PROJECT_LOCATION: "/absolute/path/to/your/flutter/project"
+  #   - LOCAL_TEST_FLAVOR: "dev"     # optional, blank is fine if the project has no flavors
+  #   - LOCAL_TEST_PLATFORM: "both"  # both|ios|android
+  #
+  # Always left in --dry-run mode here so re-running never actually uploads a patch. To actually publish a
+  # real patch, copy the step's inputs into a one-off workflow (or edit dry_run here temporarily) rather
+  # than changing the default committed here.
+  local_patch:
+    steps:
+    - path::./:
+        inputs:
+        - project_location: $LOCAL_TEST_PROJECT_LOCATION
+        - platform: $LOCAL_TEST_PLATFORM
+        - flavor: $LOCAL_TEST_FLAVOR
+        - release_version: latest
+        - dry_run: "true"
+        - is_debug_mode: "true"
+        - shorebird_token: $SHOREBIRD_TOKEN
+
+  check:
+    steps:
+    - git::https://github.com/bitrise-steplib/steps-check.git: { }
+
+  e2e:
+    steps:
+    - git::https://github.com/bitrise-steplib/steps-check.git:
+        inputs:
+        - workflow: e2e
+
+  generate-readme:
+    steps:
+    - git::https://github.com/bitrise-steplib/steps-readme-generator.git@main: { }
