@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] - 2026-12-22
+## [2.0.0] - 2026-12-23
 
 Brings the Step up to date with Shorebird CLI 1.6.161, and applies the Bitrise StepLib review feedback the
 Create Shorebird Release Step received
@@ -73,4 +73,5 @@ Split out of the combined Shorebird Build step into a dedicated, single-purpose 
 - This Step never produces a build artifact and never exports anything to `$BITRISE_DEPLOY_DIR` - a runtime
   log banner warns against following it with a store-deployment Step.
 
+[2.0.0]: https://github.com/uptech/bitrise-step-shorebird-patch/releases/tag/2.0.0
 [1.0.0]: https://github.com/uptech/bitrise-step-shorebird-patch/releases/tag/1.0.0
