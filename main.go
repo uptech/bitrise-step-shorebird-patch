@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/bitrise-io/go-steputils/stepconf"
 	"github.com/bitrise-io/go-steputils/tools"
@@ -14,29 +15,64 @@ import (
 type config struct {
 	ProjectLocation string          `env:"project_location,dir"`
 	ShorebirdToken  stepconf.Secret `env:"shorebird_token"`
-	CacheLevel      string          `env:"cache_level,opt[all,none]"`
 	IsDebugMode     bool            `env:"is_debug_mode,opt[true,false]"`
 
-	Platform         string   `env:"platform,opt[both,ios,android]"`
-	ReleaseVersion   string   `env:"release_version"`
-	Flavor           string   `env:"flavor"`
-	Target           string   `env:"target"`
-	Track            string   `env:"track,opt[stable,beta,staging]"`
-	DryRun           bool     `env:"dry_run,opt[true,false]"`
-	AllowAssetDiffs  bool     `env:"allow_asset_diffs,opt[true,false]"`
-	AllowNativeDiffs bool     `env:"allow_native_diffs,opt[true,false]"`
-	DartDefines      []string `env:"dart_defines,multiline"`
-	DartDefineFiles  []string `env:"dart_define_files,multiline"`
-	AdditionalParams string   `env:"additional_params"`
+	Platform             string   `env:"platform,opt[both,ios,android]"`
+	ReleaseVersion       string   `env:"release_version"`
+	PatchGroup           string   `env:"patch_group"`
+	Flavor               string   `env:"flavor"`
+	Target               string   `env:"target"`
+	Track                string   `env:"track,required"`
+	RolloutPercentage    string   `env:"rollout_percentage"`
+	RolloutSteps         string   `env:"rollout_steps"`
+	RolloutPauseWeekends bool     `env:"rollout_pause_weekends,opt[true,false]"`
+	RolloutTimezone      string   `env:"rollout_timezone"`
+	PatchKey             string   `env:"patch_key"`
+	DryRun               bool     `env:"dry_run,opt[true,false]"`
+	AllowAssetDiffs      bool     `env:"allow_asset_diffs,opt[true,false]"`
+	AllowNativeDiffs     bool     `env:"allow_native_diffs,opt[true,false]"`
+	AllowBuildFlagDiffs  bool     `env:"allow_build_flag_diffs,opt[true,false]"`
+	DartDefines          []string `env:"dart_define_list,multiline"`
+	DartDefineFiles      []string `env:"dart_define_file_list,multiline"`
+	SplitDebugInfo       string   `env:"split_debug_info"`
+	PublicKeyPath        string   `env:"public_key_path"`
+	PrivateKeyPath       string   `env:"private_key_path"`
+	NativeCache          bool     `env:"native_cache,opt[true,false]"`
+	AdditionalParams     string   `env:"additional_params"`
 
 	IOSCodesign           bool   `env:"ios_codesign,opt[true,false]"`
 	IOSCodesignIdentity   string `env:"ios_codesign_identity"`
 	IOSExportMethod       string `env:"ios_export_method"`
 	IOSExportOptionsPlist string `env:"ios_export_options_plist"`
 	IOSMinLinkPercentage  string `env:"ios_min_link_percentage"`
+	IOSShareDebugInfo     bool   `env:"ios_share_debug_info,opt[true,false]"`
 	IOSAdditionalParams   string `env:"ios_additional_params"`
 
 	AndroidAdditionalParams string `env:"android_additional_params"`
+}
+
+const shorebirdAPIKeyPrefix = "sb_api_"
+
+// validateConfig catches input combinations the Shorebird CLI would refuse, before spending time on a
+// Flutter build.
+func validateConfig(cfg config) error {
+	token := string(cfg.ShorebirdToken)
+	if token == "" {
+		return fmt.Errorf("shorebird_token is empty. Set the 'Shorebird API token' input to a Shorebird Console API key (Account > API Keys), stored as a Bitrise Secret")
+	}
+	if !strings.HasPrefix(token, shorebirdAPIKeyPrefix) {
+		return fmt.Errorf("shorebird_token is not a Shorebird API key (API keys start with %s). Legacy `shorebird login:ci` tokens are no longer accepted - create an API key in the Shorebird Console (Account > API Keys) and store it as a Bitrise Secret", shorebirdAPIKeyPrefix)
+	}
+	if cfg.ReleaseVersion == "" && cfg.PatchGroup == "" {
+		return fmt.Errorf("release_version is empty. Set it to the release to patch (e.g. 1.0.0+1, or latest), or set patch_group to patch every active release in a group")
+	}
+	if cfg.RolloutPercentage != "" && cfg.RolloutSteps != "" {
+		return fmt.Errorf("rollout_percentage and rollout_steps can't both be set - use one or the other")
+	}
+	if cfg.RolloutSteps == "" && (cfg.RolloutPauseWeekends || cfg.RolloutTimezone != "") {
+		return fmt.Errorf("rollout_pause_weekends and rollout_timezone only apply with rollout_steps")
+	}
+	return nil
 }
 
 func failf(msg string, args ...interface{}) {
@@ -64,8 +100,8 @@ func main() {
 		failf("Process config: project path does not exist")
 	}
 
-	if string(cfg.ShorebirdToken) == "" {
-		failf("Process config: shorebird_token is empty. Set the 'Shorebird API token' input to a Shorebird Console API key (Account > API Keys), stored as a Bitrise Secret.")
+	if err := validateConfig(cfg); err != nil {
+		failf("Process config: %s", err)
 	}
 	if err := os.Setenv("SHOREBIRD_TOKEN", string(cfg.ShorebirdToken)); err != nil {
 		failf("Process config: failed to set SHOREBIRD_TOKEN env var: %s", err)
@@ -79,6 +115,14 @@ func main() {
 	shorebirdBin, err := ensureShorebirdCLI()
 	if err != nil {
 		failf("Run: failed to install/locate Shorebird CLI: %s", err)
+	}
+
+	if rev, err := shorebirdRevision(shorebirdBin); err != nil {
+		log.Warnf("Failed to determine shorebird CLI revision: %s", err)
+	} else if err := tools.ExportEnvironmentWithEnvman("SHOREBIRD_CLI_REVISION", rev); err != nil {
+		log.Warnf("Failed to export SHOREBIRD_CLI_REVISION: %s", err)
+	} else {
+		log.Donef("- SHOREBIRD_CLI_REVISION: %s", rev)
 	}
 
 	if err := verifyShorebirdProject(projectLocationAbs); err != nil {
@@ -104,17 +148,21 @@ func main() {
 
 		fmt.Println()
 		log.Infof("Shorebird patch: %s", spec.displayName)
-		stdout, err := runShorebirdCommand(shorebirdBin, projectLocationAbs, args)
+		stdout, stderr, err := runShorebirdCommand(shorebirdBin, projectLocationAbs, args)
 		if err != nil {
 			failf("Run: shorebird patch failed for %s: %s", spec.displayName, err)
 		}
 
-		rv, pn := parseShorebirdOutput(stdout)
-		if rv != "" {
-			releaseVersion = rv
+		res, err := parsePatchEnvelope(stdout)
+		if err != nil {
+			log.Warnf("Failed to read the Shorebird CLI's JSON output, falling back to parsing its logs: %s", err)
+			res.releaseVersion, res.patchNumber = parseShorebirdOutput(stderr)
 		}
-		if pn != "" {
-			patchNumber = pn
+		if res.releaseVersion != "" {
+			releaseVersion = res.releaseVersion
+		}
+		if res.patchNumber != "" {
+			patchNumber = res.patchNumber
 		}
 	}
 
@@ -140,25 +188,4 @@ func main() {
 	fmt.Println()
 	log.Infof("Patch complete - no build artifact was produced or exported.")
 	log.Warnf("Do NOT follow this Step with a store-deployment Step (App Store Connect, Google Play, Firebase App Distribution, etc.) - there is nothing for it to consume.")
-
-	if cfg.CacheLevel == "all" {
-		fmt.Println()
-		log.Infof("Collecting cache")
-
-		if err := cacheCocoapodsDeps(projectLocationAbs); err != nil {
-			log.Warnf("Failed to collect cocoapods cache, error: %s", err)
-		}
-		if err := cacheCarthageDeps(projectLocationAbs); err != nil {
-			log.Warnf("Failed to collect carthage cache, error: %s", err)
-		}
-		if err := cacheAndroidDeps(projectLocationAbs); err != nil {
-			log.Warnf("Failed to collect android cache, error: %s", err)
-		}
-		if err := cacheFlutterDeps(projectLocationAbs); err != nil {
-			log.Warnf("Failed to collect flutter cache, error: %s", err)
-		}
-		if err := cacheShorebirdCLI(); err != nil {
-			log.Warnf("Failed to collect shorebird CLI cache, error: %s", err)
-		}
-	}
 }

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -63,7 +66,7 @@ func TestBuildPatchArgs(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
-		"patch", "ios",
+		"--json", "patch", "ios",
 		"--release-version=latest",
 		"--track=stable",
 		"--allow-native-diffs",
@@ -100,11 +103,197 @@ func TestBuildPatchArgs_DartDefinesAndAdditionalParams(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
-		"patch", "android",
+		"--json", "patch", "android",
 		"--dart-define=API_URL=https://example.com",
 		"--dart-define-from-file=config.json",
 		"--public-key-cmd=echo",
 		"--",
 		"--no-tree-shake-icons",
 	}, args)
+}
+
+func TestBuildPatchArgs_NewOptions(t *testing.T) {
+	cfg := config{
+		ReleaseVersion:       "1.2.3+4",
+		Track:                "qa",
+		RolloutSteps:         "10:1h,50:1d,100",
+		RolloutPauseWeekends: true,
+		RolloutTimezone:      "America/New_York",
+		PatchKey:             "abc123",
+		AllowBuildFlagDiffs:  true,
+		SplitDebugInfo:       "build/symbols",
+		PublicKeyPath:        "keys/public.pem",
+		PrivateKeyPath:       "keys/private.pem",
+		NativeCache:          true,
+		IOSCodesign:          true,
+		IOSShareDebugInfo:    true,
+	}
+	spec := platformSpec{displayName: "iOS", platformArg: "ios"}
+
+	args, err := buildPatchArgs(cfg, spec)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{
+		"--json", "patch", "ios",
+		"--release-version=1.2.3+4",
+		"--track=qa",
+		"--rollout-steps=10:1h,50:1d,100",
+		"--pause-weekends",
+		"--timezone=America/New_York",
+		"--patch-key=abc123",
+		"--allow-build-flag-diffs",
+		"--split-debug-info=build/symbols",
+		"--public-key-path=keys/public.pem",
+		"--private-key-path=keys/private.pem",
+		"--native-cache",
+		"--share-debug-info",
+	}, args)
+}
+
+func TestBuildPatchArgs_RolloutPercentage(t *testing.T) {
+	cfg := config{ReleaseVersion: "latest", Track: "stable", RolloutPercentage: "10", IOSShareDebugInfo: true}
+	spec := platformSpec{displayName: "Android", platformArg: "android"}
+
+	args, err := buildPatchArgs(cfg, spec)
+	require.NoError(t, err)
+
+	// --share-debug-info is iOS-only.
+	assert.Equal(t, []string{"--json", "patch", "android", "--release-version=latest", "--track=stable", "--rollout=10"}, args)
+}
+
+func TestBuildPatchArgs_PatchGroup(t *testing.T) {
+	tests := []struct {
+		name           string
+		releaseVersion string
+		want           []string
+	}{
+		{
+			name:           "latest patches the whole group",
+			releaseVersion: "latest",
+			want:           []string{"--json", "patch", "android", "--patch-group=beta", "--track=stable"},
+		},
+		{
+			name:           "a specific version patches that member",
+			releaseVersion: "1.2.3+4",
+			want:           []string{"--json", "patch", "android", "--release-version=1.2.3+4", "--patch-group=beta", "--track=stable"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := config{ReleaseVersion: tt.releaseVersion, PatchGroup: "beta", Track: "stable"}
+			spec := platformSpec{displayName: "Android", platformArg: "android"}
+
+			args, err := buildPatchArgs(cfg, spec)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, args)
+		})
+	}
+}
+
+func TestValidateConfig(t *testing.T) {
+	valid := config{ShorebirdToken: "sb_api_abc", ReleaseVersion: "latest", Track: "stable"}
+
+	tests := []struct {
+		name    string
+		mutate  func(*config)
+		wantErr string
+	}{
+		{name: "valid", mutate: func(*config) {}},
+		{name: "empty token", mutate: func(c *config) { c.ShorebirdToken = "" }, wantErr: "empty"},
+		{name: "legacy CI token", mutate: func(c *config) { c.ShorebirdToken = "eyJsZWdhY3k=" }, wantErr: "sb_api_"},
+		{name: "no release version or group", mutate: func(c *config) { c.ReleaseVersion = "" }, wantErr: "release_version"},
+		{name: "group without release version", mutate: func(c *config) { c.ReleaseVersion = ""; c.PatchGroup = "beta" }},
+		{
+			name:    "percentage and steps",
+			mutate:  func(c *config) { c.RolloutPercentage = "10"; c.RolloutSteps = "10:1h,100" },
+			wantErr: "rollout_percentage",
+		},
+		{
+			name:    "pause weekends without steps",
+			mutate:  func(c *config) { c.RolloutPauseWeekends = true },
+			wantErr: "rollout_steps",
+		},
+		{
+			name:    "timezone without steps",
+			mutate:  func(c *config) { c.RolloutTimezone = "UTC" },
+			wantErr: "rollout_steps",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := valid
+			tt.mutate(&cfg)
+			err := validateConfig(cfg)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestParsePatchEnvelope(t *testing.T) {
+	tests := []struct {
+		name   string
+		stdout string
+		want   patchResult
+	}{
+		{
+			name:   "published patch",
+			stdout: `{"status":"success","data":{"app_id":"a","track":"stable","rollout_percentage":100.0,"link_key":"abc","patches":[{"platform":"android","release_id":1,"release_version":"1.2.3+4","patch_id":9,"patch_number":7,"link_percentage":null,"already_published":false,"link_result":null}]},"meta":{"version":"1.6.161","command":"patch"}}` + "\n",
+			want:   patchResult{releaseVersion: "1.2.3+4", patchNumber: "7"},
+		},
+		{
+			name:   "single-platform dry run",
+			stdout: `{"status":"success","data":{"dry_run":true,"app_id":"a","platform":"ios","release_id":1,"release_version":"1.2.3+4","link_percentage":97.5},"meta":{}}`,
+			want:   patchResult{releaseVersion: "1.2.3+4"},
+		},
+		{
+			name:   "patch group dry run",
+			stdout: `{"status":"success","data":{"dry_run":true,"app_id":"a","patch_group":"beta","patches":[{"platform":"android","release_id":1,"release_version":"1.0.0+1"},{"platform":"android","release_id":2,"release_version":"1.1.0+2"}]},"meta":{}}`,
+			want:   patchResult{releaseVersion: "1.1.0+2"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := parsePatchEnvelope(tt.stdout)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, res)
+		})
+	}
+
+	t.Run("error envelope", func(t *testing.T) {
+		_, err := parsePatchEnvelope(`{"status":"error","error":{"message":"nope"}}`)
+		assert.Error(t, err)
+	})
+	t.Run("not JSON", func(t *testing.T) {
+		_, err := parsePatchEnvelope("✅ Published Patch 4!")
+		assert.Error(t, err)
+	})
+}
+
+func TestShorebirdRevision(t *testing.T) {
+	root := t.TempDir()
+	binPath := filepath.Join(root, "bin", "shorebird")
+	require.NoError(t, os.MkdirAll(filepath.Dir(binPath), 0o755))
+	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755))
+
+	git := func(args ...string) string {
+		out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput()
+		require.NoError(t, err, string(out))
+		return string(out)
+	}
+	git("init", "-q")
+	git("add", ".")
+	git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init")
+	want := git("rev-parse", "HEAD")
+
+	rev, err := shorebirdRevision(binPath)
+	require.NoError(t, err)
+	assert.Equal(t, want[:len(want)-1], rev)
 }
